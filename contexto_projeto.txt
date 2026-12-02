@@ -1,0 +1,2717 @@
+================================================================================
+CONTEXTO COMPLETO DO PROJETO - GERADO EM 01/12/2026 22:44:36
+TOTAL DE ARQUIVOS INCLUÍDOS: 11
+================================================================================
+
+================================================================================
+ARQUIVO: MEMORIA_PROJETO.md
+================================================================================
+# MEMÓRIA DO PROJETO - SISTEMA DE GESTÃO INTEGRADA
+
+## 1. Regras Obrigatórias de Fluxo e Entrega
+- **NUNCA escrever blocos de código `.py` diretamente nas mensagens do chat.**
+- **Sempre gerar os arquivos prontos para download** (`.py` ou `.md`), acompanhados apenas de um resumo curto em tópicos do que foi criado ou alterado.
+- **Limite de tamanho e envio:** Gerar **1 arquivo por envio** mantendo cada módulo enxuto (máximo ~140 linhas por arquivo, dividindo em submódulos quando necessário) para evitar falhas na geração dos links de download.
+- **Idioma:** Todo o código, variáveis, tabelas, mensagens e documentação em **Português (Brasil)** usando padrão `snake_case`.
+- **Sincronização de Contexto:** O usuário roda `empacotar_contexto.py` na raiz do projeto para gerar `contexto_projeto.txt` e o anexa ao iniciar uma sessão.
+
+---
+
+## 2. Arquitetura e Identidade Visual
+- **Stack:** Python 3.12 + `customtkinter` (Light Mode) + `reportlab` + `sqlite3`.
+- **Centros de Custo (Bancos Independentes no OneDrive):**
+  - `CC_01`: **SP Lasercut** (`dados_sp_lasercut.db` / `trava_sp_lasercut.lock`) — Cor `#1D4ED8` / `#2563EB`
+  - `CC_02`: **Movile** (`dados_movile.db` / `trava_movile.lock`) — Cor `#0F766E` / `#0D9488`
+- **Concorrência:** Toda escrita (`INSERT`, `UPDATE`, `DELETE`) nos bancos dos centros de custo deve usar `with TravaOneDrive(codigo_cc):`.
+- **Paleta:** Sidebar `#0F172A` (hover `#1E293B`), Fundo `#F8FAFC`, Cartões `#FFFFFF` (borda `#E2E8F0`), Texto `#0F172A` / `#475569`.
+
+---
+
+## 3. Estado Atual dos Arquivos
+- [x] `config.py` — Configurações, caminhos OneDrive e `CENTROS_CUSTO`.
+- [x] `lock_manager.py` — `TravaOneDrive(codigo_cc)` e `ErroConcorrenciaOneDrive`.
+- [x] `auth_db.py` — `TravaUsuarios`, `cadastrar_usuario`, `autenticar_usuario` (retorna `{"id", "nome_completo", "usuario"}`).
+- [x] `tela_login.py` — Split-screen de login, cadastro, pasta compartilhada e seleção de CC.
+- [x] `main.py` — `AppGestao(ctk.CTk)` alternando `TelaLoginFrame` e `TelaPrincipalFrame`.
+- [x] `empacotar_contexto.py` — Gera `contexto_projeto.txt` com todos os `.py` e `.md` do projeto.
+- [x] `componentes_ui.py` — `EntradaMoeda` (estilo Excel `R$ 0,00`), `EntradaData` (com botão `📅` e `SeletorCalendarioPopup`) e `EntradaCpfCnpj` (pontuação + validação de dígitos).
+- [x] `gerador_pdf.py` — `gerar_relatorio_financeiro_pdf(...)` via ReportLab adaptado às cores do CC.
+- [x] `mod_adm_parceiros.py` — `AbaParceirosFrame` (CRUD de Clientes e Fornecedores com `EntradaCpfCnpj`).
+- [x] `tela_principal.py` — Sidebar + Header + carregamento de `ModuloAdministrativoFrame(container, usuario, codigo_cc)`.
+
+---
+
+## 4. Regras de Negócio Definidas (Integração Etapas 1 e 2)
+- **Módulo Orçamentos:** Novo orçamento é salvo com status `"Aguardando Aprovação"`. Um botão na tela permite alterar o status para `"Aprovado"` (ou `"Recusado"`).
+- **Módulo Administrativo (Contas a Receber):** Possui botão **`Importar Orçamento Aprovado`** que lista apenas orçamentos com status `"Aprovado"` ainda não convertidos. Ao selecionar um orçamento, gera o lançamento em Contas a Receber (vinculado ao `orcamento_id`) e muda o status do orçamento para `"Faturado"` para evitar duplicidade.
+
+---
+
+## 5. Backlog Imediato (Próximo Chat)
+1. **Gerar `database.py` (enxuto, < 140 linhas):** Tabelas `parceiros`, `lancamentos_financeiros` (com `orcamento_id`), `orcamentos` e `orcamento_itens`, além das funções de CRUD e conversão de orçamento aprovado em receita.
+2. **Gerar `mod_adm_modal.py` (enxuto, < 140 linhas):** Modal de lançamento financeiro (`EntradaData`, `EntradaMoeda`) e modal de importação de orçamentos aprovados.
+3. **Gerar `mod_administrativo.py` (enxuto, < 140 linhas):** Cards de resumo, filtros, listagem de lançamentos, ações rápidas e abas integrando `AbaParceirosFrame` e `gerador_pdf.py`.
+4. **Etapa 2 (`mod_orcamentos.py` + PDF de orçamento)** e **Etapa 3 (`mod_maquinas.py` + PDF técnico)**.
+
+
+================================================================================
+ARQUIVO: auth_db.py
+================================================================================
+import os
+import sqlite3
+import hashlib
+import time
+import socket
+from config import obter_caminho_db_usuarios
+
+TEMPO_ESPERA_TENTATIVA = 1.5
+MAX_TENTATIVAS_LOCK = 15
+TEMPO_EXPIRACAO_LOCK = 35.0
+ATRASO_POS_GRAVACAO = 1.0
+
+
+class TravaUsuarios:
+    """Gerencia trava exclusiva para o banco de usuários no OneDrive."""
+
+    def __init__(self, caminho_db: str):
+        pasta = os.path.dirname(caminho_db)
+        os.makedirs(pasta, exist_ok=True)
+        self.caminho_lock = os.path.join(pasta, "trava_usuarios.lock")
+        self.nome_maquina = socket.gethostname()
+        self.trava_adquirida = False
+
+    def _trava_expirada(self) -> bool:
+        try:
+            idade = time.time() - os.path.getmtime(self.caminho_lock)
+            return idade > TEMPO_EXPIRACAO_LOCK
+        except FileNotFoundError:
+            return True
+
+    def __enter__(self):
+        tentativas = 0
+        while tentativas < MAX_TENTATIVAS_LOCK:
+            if os.path.exists(self.caminho_lock):
+                if self._trava_expirada():
+                    try:
+                        os.remove(self.caminho_lock)
+                    except OSError:
+                        pass
+                else:
+                    tentativas += 1
+                    time.sleep(TEMPO_ESPERA_TENTATIVA)
+                    continue
+
+            try:
+                with open(self.caminho_lock, "x", encoding="utf-8") as f:
+                    f.write(f"PC={self.nome_maquina}\nTIME={time.time()}\n")
+                self.trava_adquirida = True
+                return self
+            except FileExistsError:
+                tentativas += 1
+                time.sleep(TEMPO_ESPERA_TENTATIVA)
+
+        raise TimeoutError("Banco de usuários ocupado por outro computador. Tente novamente em instantes.")
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.trava_adquirida:
+            time.sleep(ATRASO_POS_GRAVACAO)
+            try:
+                if os.path.exists(self.caminho_lock):
+                    os.remove(self.caminho_lock)
+            except OSError:
+                pass
+            finally:
+                self.trava_adquirida = False
+
+
+def _gerar_hash_senha(senha: str) -> str:
+    return hashlib.sha256(senha.encode("utf-8")).hexdigest()
+
+
+def inicializar_banco_usuarios():
+    caminho_db = obter_caminho_db_usuarios()
+    os.makedirs(os.path.dirname(caminho_db), exist_ok=True)
+    with sqlite3.connect(caminho_db) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS usuarios (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nome_completo TEXT NOT NULL,
+                usuario TEXT NOT NULL UNIQUE,
+                senha_hash TEXT NOT NULL,
+                criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.commit()
+
+
+def cadastrar_usuario(nome_completo: str, usuario: str, senha: str) -> tuple[bool, str]:
+    nome_completo = nome_completo.strip()
+    usuario = usuario.strip().lower()
+    senha = senha.strip()
+
+    if not nome_completo or not usuario or not senha:
+        return False, "Preencha todos os campos obrigatórios."
+
+    if len(senha) < 4:
+        return False, "A senha deve ter pelo menos 4 caracteres."
+
+    try:
+        caminho_db = obter_caminho_db_usuarios()
+        with TravaUsuarios(caminho_db):
+            inicializar_banco_usuarios()
+            senha_hash = _gerar_hash_senha(senha)
+            with sqlite3.connect(caminho_db) as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "INSERT INTO usuarios (nome_completo, usuario, senha_hash) VALUES (?, ?, ?)",
+                    (nome_completo, usuario, senha_hash)
+                )
+                conn.commit()
+        return True, "Usuário cadastrado com sucesso!"
+    except sqlite3.IntegrityError:
+        return False, "Este nome de usuário já está em uso."
+    except Exception as e:
+        return False, f"Erro ao cadastrar usuário: {str(e)}"
+
+
+def autenticar_usuario(usuario: str, senha: str) -> tuple[bool, str, dict | None]:
+    usuario = usuario.strip().lower()
+    senha = senha.strip()
+
+    if not usuario or not senha:
+        return False, "Informe usuário e senha.", None
+
+    try:
+        caminho_db = obter_caminho_db_usuarios()
+        if not os.path.exists(caminho_db):
+            inicializar_banco_usuarios()
+
+        senha_hash = _gerar_hash_senha(senha)
+        with sqlite3.connect(caminho_db) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id, nome_completo, usuario FROM usuarios WHERE usuario = ? AND senha_hash = ?",
+                (usuario, senha_hash)
+            )
+            registro = cursor.fetchone()
+
+        if registro:
+            dados = {
+                "id": registro[0],
+                "nome_completo": registro[1],
+                "usuario": registro[2]
+            }
+            return True, f"Bem-vindo(a), {registro[1]}!", dados
+        else:
+            return False, "Usuário ou senha inválidos.", None
+    except Exception as e:
+        return False, f"Erro ao autenticar: {str(e)}", None
+
+
+================================================================================
+ARQUIVO: componentes_ui.py
+================================================================================
+import re
+import calendar
+from datetime import datetime, date
+import customtkinter as ctk
+
+
+def formatar_moeda_brl(valor: float) -> str:
+    negativo = valor < 0
+    valor_abs = abs(round(float(valor), 2))
+    inteiro, decimal = f"{valor_abs:.2f}".split(".")
+    inteiro_formatado = f"{int(inteiro):,}".replace(",", ".")
+    prefixo = "-R$ " if negativo else "R$ "
+    return f"{prefixo}{inteiro_formatado},{decimal}"
+
+
+def parse_moeda_brl(texto: str) -> float:
+    if not texto:
+        return 0.0
+    negativo = "-" in str(texto)
+    digitos = re.sub(r"\D", "", str(texto))
+    if not digitos:
+        return 0.0
+    valor = int(digitos) / 100.0
+    return -valor if negativo else valor
+
+
+def validar_cpf(cpf: str) -> bool:
+    numeros = re.sub(r"\D", "", cpf or "")
+    if len(numeros) != 11 or numeros == numeros[0] * 11:
+        return False
+    soma1 = sum(int(numeros[i]) * (10 - i) for i in range(9))
+    digito1 = (soma1 * 10) % 11
+    if digito1 == 10:
+        digito1 = 0
+    if digito1 != int(numeros[9]):
+        return False
+    soma2 = sum(int(numeros[i]) * (11 - i) for i in range(10))
+    digito2 = (soma2 * 10) % 11
+    if digito2 == 10:
+        digito2 = 0
+    return digito2 == int(numeros[10])
+
+
+def validar_cnpj(cnpj: str) -> bool:
+    numeros = re.sub(r"\D", "", cnpj or "")
+    if len(numeros) != 14 or numeros == numeros[0] * 14:
+        return False
+    pesos1 = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]
+    soma1 = sum(int(numeros[i]) * pesos1[i] for i in range(12))
+    resto1 = soma1 % 11
+    digito1 = 0 if resto1 < 2 else 11 - resto1
+    if digito1 != int(numeros[12]):
+        return False
+    pesos2 = [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]
+    soma2 = sum(int(numeros[i]) * pesos2[i] for i in range(13))
+    resto2 = soma2 % 11
+    digito2 = 0 if resto2 < 2 else 11 - resto2
+    return digito2 == int(numeros[13])
+
+
+def formatar_cpf_cnpj(texto: str) -> str:
+    digitos = re.sub(r"\D", "", texto or "")[:14]
+    if len(digitos) <= 11:
+        if len(digitos) <= 3:
+            return digitos
+        if len(digitos) <= 6:
+            return f"{digitos[:3]}.{digitos[3:]}"
+        if len(digitos) <= 9:
+            return f"{digitos[:3]}.{digitos[3:6]}.{digitos[6:]}"
+        return f"{digitos[:3]}.{digitos[3:6]}.{digitos[6:9]}-{digitos[9:]}"
+    else:
+        if len(digitos) <= 12:
+            return f"{digitos[:2]}.{digitos[2:5]}.{digitos[5:8]}/{digitos[8:]}"
+        return f"{digitos[:2]}.{digitos[2:5]}.{digitos[5:8]}/{digitos[8:12]}-{digitos[12:]}"
+
+
+class EntradaMoeda(ctk.CTkEntry):
+    """Campo numérico que se comporta exatamente como célula moeda do Excel (R$ 0,00)."""
+
+    def __init__(self, master, valor_inicial: float = 0.0, **kwargs):
+        kwargs.setdefault("justify", "right")
+        kwargs.setdefault("fg_color", "#F8FAFC")
+        kwargs.setdefault("border_color", "#CBD5E1")
+        kwargs.setdefault("text_color", "#0F172A")
+        super().__init__(master, **kwargs)
+        self._centavos = int(round(abs(valor_inicial) * 100))
+        self._atualizar_texto()
+        self.bind("<KeyPress>", self._ao_pressionar_tecla)
+        self.bind("<FocusIn>", lambda e: self.icursor("end"))
+
+    def _atualizar_texto(self):
+        self.delete(0, "end")
+        self.insert(0, formatar_moeda_brl(self._centavos / 100.0))
+        self.icursor("end")
+
+    def _ao_pressionar_tecla(self, event):
+        if event.keysym in ("Tab", "ISO_Left_Tab", "Return", "Escape"):
+            return
+        if event.keysym == "BackSpace":
+            self._centavos //= 10
+            self._atualizar_texto()
+            return "break"
+        if event.keysym == "Delete":
+            self._centavos = 0
+            self._atualizar_texto()
+            return "break"
+        if event.char and event.char.isdigit():
+            if self._centavos < 99999999999:
+                self._centavos = (self._centavos * 10) + int(event.char)
+                self._atualizar_texto()
+            return "break"
+        return "break"
+
+    def obter_valor(self) -> float:
+        return round(self._centavos / 100.0, 2)
+
+    def definir_valor(self, valor: float):
+        self._centavos = int(round(abs(float(valor or 0.0)) * 100))
+        self._atualizar_texto()
+
+
+class SeletorCalendarioPopup(ctk.CTkToplevel):
+    """Janela flutuante de calendário para seleção rápida de data."""
+
+    MESES_PT = [
+        "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+        "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"
+    ]
+
+    def __init__(self, master, data_inicial: date, ao_selecionar, cor_destaque: str = "#1D4ED8"):
+        super().__init__(master)
+        self.ao_selecionar = ao_selecionar
+        self.cor_destaque = cor_destaque
+        self.ano = data_inicial.year
+        self.mes = data_inicial.month
+        self.data_selecionada = data_inicial
+
+        self.title("Selecionar Data")
+        self.geometry("290x310")
+        self.resizable(False, False)
+        self.configure(fg_color="#FFFFFF")
+        self.transient(master.winfo_toplevel())
+        self.grab_set()
+
+        try:
+            x = master.winfo_rootx()
+            y = master.winfo_rooty() + master.winfo_height() + 4
+            self.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+
+        self._construir_ui()
+
+    def _construir_ui(self):
+        topo = ctk.CTkFrame(self, fg_color="#0F172A", corner_radius=0, height=44)
+        topo.pack(fill="x")
+        topo.pack_propagate(False)
+
+        ctk.CTkButton(
+            topo, text="◀", width=32, height=28, fg_color="#1E293B",
+            hover_color="#334155", text_color="#FFFFFF", command=self._mes_anterior
+        ).pack(side="left", padx=8)
+
+        self.lbl_mes_ano = ctk.CTkLabel(
+            topo, text="", font=ctk.CTkFont(size=13, weight="bold"), text_color="#FFFFFF"
+        )
+        self.lbl_mes_ano.pack(side="left", expand=True)
+
+        ctk.CTkButton(
+            topo, text="▶", width=32, height=28, fg_color="#1E293B",
+            hover_color="#334155", text_color="#FFFFFF", command=self._proximo_mes
+        ).pack(side="right", padx=8)
+
+        self.grade = ctk.CTkFrame(self, fg_color="#FFFFFF")
+        self.grade.pack(fill="both", expand=True, padx=10, pady=8)
+
+        rodape = ctk.CTkFrame(self, fg_color="#F8FAFC", height=36)
+        rodape.pack(fill="x")
+        ctk.CTkButton(
+            rodape, text="Hoje", width=80, height=26, fg_color=self.cor_destaque,
+            text_color="#FFFFFF", font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._selecionar_hoje
+        ).pack(pady=5)
+
+        self._renderizar_dias()
+
+    def _renderizar_dias(self):
+        for w in self.grade.winfo_children():
+            w.destroy()
+
+        self.lbl_mes_ano.configure(text=f"{self.MESES_PT[self.mes - 1]} {self.ano}")
+
+        dias_semana = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"]
+        for col, nome in enumerate(dias_semana):
+            ctk.CTkLabel(
+                self.grade, text=nome, font=ctk.CTkFont(size=11, weight="bold"),
+                text_color="#64748B", width=34
+            ).grid(row=0, column=col, pady=(0, 4))
+
+        cal = calendar.Calendar(firstweekday=6)
+        semanas = cal.monthdayscalendar(self.ano, self.mes)
+        hoje = date.today()
+
+        for linha, semana in enumerate(semanas, start=1):
+            for col, dia in enumerate(semana):
+                if dia == 0:
+                    ctk.CTkLabel(self.grade, text="", width=34, height=28).grid(row=linha, column=col)
+                else:
+                    data_btn = date(self.ano, self.mes, dia)
+                    eh_sel = data_btn == self.data_selecionada
+                    eh_hoje = data_btn == hoje
+                    cor_fg = self.cor_destaque if eh_sel else ("#E2E8F0" if eh_hoje else "transparent")
+                    cor_txt = "#FFFFFF" if eh_sel else "#0F172A"
+                    ctk.CTkButton(
+                        self.grade,
+                        text=str(dia),
+                        width=34,
+                        height=28,
+                        corner_radius=6,
+                        fg_color=cor_fg,
+                        hover_color="#CBD5E1",
+                        text_color=cor_txt,
+                        font=ctk.CTkFont(size=11, weight="bold" if (eh_sel or eh_hoje) else "normal"),
+                        command=lambda d=data_btn: self._confirmar(d),
+                    ).grid(row=linha, column=col, padx=1, pady=1)
+
+    def _mes_anterior(self):
+        if self.mes == 1:
+            self.mes = 12
+            self.ano -= 1
+        else:
+            self.mes -= 1
+        self._renderizar_dias()
+
+    def _proximo_mes(self):
+        if self.mes == 12:
+            self.mes = 1
+            self.ano += 1
+        else:
+            self.mes += 1
+        self._renderizar_dias()
+
+    def _selecionar_hoje(self):
+        self._confirmar(date.today())
+
+    def _confirmar(self, data_escolhida: date):
+        self.ao_selecionar(data_escolhida)
+        self.destroy()
+
+
+class EntradaData(ctk.CTkFrame):
+    """Campo de data DD/MM/AAAA com máscara automática e botão de calendário."""
+
+    def __init__(self, master, data_inicial: date | None = None, cor_destaque: str = "#1D4ED8", height: int = 36, **kwargs):
+        super().__init__(master, fg_color="transparent", **kwargs)
+        self.cor_destaque = cor_destaque
+
+        self.entry = ctk.CTkEntry(
+            self,
+            placeholder_text="DD/MM/AAAA",
+            height=height,
+            fg_color="#F8FAFC",
+            border_color="#CBD5E1",
+            text_color="#0F172A",
+        )
+        self.entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.entry.bind("<KeyRelease>", self._ao_digitar)
+
+        self.btn_cal = ctk.CTkButton(
+            self,
+            text="📅",
+            width=36,
+            height=height,
+            corner_radius=8,
+            fg_color="#E2E8F0",
+            hover_color="#CBD5E1",
+            text_color="#0F172A",
+            font=ctk.CTkFont(size=14),
+            command=self._abrir_calendario,
+        )
+        self.btn_cal.pack(side="right")
+
+        if data_inicial is not None:
+            self.definir_data(data_inicial)
+
+    def _ao_digitar(self, event):
+        if event.keysym in ("BackSpace", "Delete", "Left", "Right", "Tab"):
+            return
+        digitos = re.sub(r"\D", "", self.entry.get())[:8]
+        formatado = ""
+        if len(digitos) <= 2:
+            formatado = digitos
+        elif len(digitos) <= 4:
+            formatado = f"{digitos[:2]}/{digitos[2:]}"
+        else:
+            formatado = f"{digitos[:2]}/{digitos[2:4]}/{digitos[4:]}"
+        if self.entry.get() != formatado:
+            self.entry.delete(0, "end")
+            self.entry.insert(0, formatado)
+
+    def _abrir_calendario(self):
+        data_atual = self.obter_data() or date.today()
+        SeletorCalendarioPopup(
+            self,
+            data_inicial=data_atual,
+            ao_selecionar=self.definir_data,
+            cor_destaque=self.cor_destaque,
+        )
+
+    def definir_data(self, data_obj: date | str):
+        self.entry.delete(0, "end")
+        if isinstance(data_obj, date):
+            self.entry.insert(0, data_obj.strftime("%d/%m/%Y"))
+        elif isinstance(data_obj, str) and data_obj.strip():
+            txt = data_obj.strip()
+            if "-" in txt and len(txt) >= 10:
+                try:
+                    dt = datetime.strptime(txt[:10], "%Y-%m-%d").date()
+                    self.entry.insert(0, dt.strftime("%d/%m/%Y"))
+                    return
+                except ValueError:
+                    pass
+            self.entry.insert(0, txt)
+
+    def obter_data(self) -> date | None:
+        txt = self.entry.get().strip()
+        if not txt:
+            return None
+        try:
+            return datetime.strptime(txt, "%d/%m/%Y").date()
+        except ValueError:
+            return None
+
+    def obter_texto(self) -> str:
+        return self.entry.get().strip()
+
+    def obter_iso(self) -> str:
+        dt = self.obter_data()
+        return dt.strftime("%Y-%m-%d") if dt else ""
+
+
+class EntradaCpfCnpj(ctk.CTkFrame):
+    """Campo de CPF/CNPJ com pontuação automática e validação matemática em tempo real."""
+
+    def __init__(self, master, height: int = 36, **kwargs):
+        super().__init__(master, fg_color="transparent", **kwargs)
+
+        self.entry = ctk.CTkEntry(
+            self,
+            placeholder_text="CPF ou CNPJ",
+            height=height,
+            fg_color="#F8FAFC",
+            border_color="#CBD5E1",
+            text_color="#0F172A",
+        )
+        self.entry.pack(fill="x", expand=True)
+        self.entry.bind("<KeyRelease>", self._ao_digitar)
+
+        self.lbl_status = ctk.CTkLabel(
+            self,
+            text="",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color="#64748B",
+            height=14,
+        )
+        self.lbl_status.pack(anchor="w", pady=(2, 0))
+
+    def _ao_digitar(self, event=None):
+        texto_atual = self.entry.get()
+        formatado = formatar_cpf_cnpj(texto_atual)
+        if texto_atual != formatado:
+            self.entry.delete(0, "end")
+            self.entry.insert(0, formatado)
+        self.validar()
+
+    def validar(self) -> tuple[bool, str]:
+        digitos = re.sub(r"\D", "", self.entry.get())
+        if not digitos:
+            self.entry.configure(border_color="#CBD5E1")
+            self.lbl_status.configure(text="", text_color="#64748B")
+            return True, "Vazio"
+
+        if len(digitos) == 11:
+            if validar_cpf(digitos):
+                self.entry.configure(border_color="#16A34A")
+                self.lbl_status.configure(text="✓ CPF válido", text_color="#16A34A")
+                return True, "CPF"
+            else:
+                self.entry.configure(border_color="#DC2626")
+                self.lbl_status.configure(text="✕ CPF inválido", text_color="#DC2626")
+                return False, "CPF inválido"
+
+        if len(digitos) == 14:
+            if validar_cnpj(digitos):
+                self.entry.configure(border_color="#16A34A")
+                self.lbl_status.configure(text="✓ CNPJ válido", text_color="#16A34A")
+                return True, "CNPJ"
+            else:
+                self.entry.configure(border_color="#DC2626")
+                self.lbl_status.configure(text="✕ CNPJ inválido", text_color="#DC2626")
+                return False, "CNPJ inválido"
+
+        self.entry.configure(border_color="#F59E0B")
+        self.lbl_status.configure(text="Documento incompleto (11 ou 14 dígitos)", text_color="#D97706")
+        return False, "Incompleto"
+
+    def obter_texto(self) -> str:
+        return self.entry.get().strip()
+
+    def definir_texto(self, valor: str):
+        self.entry.delete(0, "end")
+        if valor:
+            self.entry.insert(0, formatar_cpf_cnpj(valor))
+        self.validar()
+
+
+================================================================================
+ARQUIVO: config.py
+================================================================================
+import os
+import json
+
+NOME_SISTEMA = "Sistema de Gestão Integrada"
+VERSAO = "1.0.0"
+
+CENTROS_CUSTO = {
+    "CC_01": {
+        "nome": "SP Lasercut",
+        "arquivo_db": "dados_sp_lasercut.db",
+        "arquivo_lock": "trava_sp_lasercut.lock"
+    },
+    "CC_02": {
+        "nome": "Movile",
+        "arquivo_db": "dados_movile.db",
+        "arquivo_lock": "trava_movile.lock"
+    }
+}
+
+ARQUIVO_CONFIG_LOCAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config_local.json")
+PASTA_RELATORIOS_TEMP = os.path.join(os.path.expanduser("~"), "Documents", "Relatorios_Gestao")
+
+TEMPO_ESPERA_TENTATIVA = 2.0
+MAX_TENTATIVAS_LOCK = 15
+TEMPO_EXPIRACAO_LOCK = 35.0
+ATRASO_POS_GRAVACAO = 1.5
+
+
+def salvar_pasta_compartilhada(caminho: str):
+    dados = {"pasta_compartilhada": caminho}
+    with open(ARQUIVO_CONFIG_LOCAL, "w", encoding="utf-8") as f:
+        json.dump(dados, f, ensure_ascii=False, indent=4)
+
+
+def carregar_pasta_compartilhada() -> str:
+    if os.path.exists(ARQUIVO_CONFIG_LOCAL):
+        try:
+            with open(ARQUIVO_CONFIG_LOCAL, "r", encoding="utf-8") as f:
+                dados = json.load(f)
+                caminho = dados.get("pasta_compartilhada", "")
+                if caminho and os.path.exists(caminho):
+                    return caminho
+        except Exception:
+            pass
+    onedrive_padrao = os.environ.get("OneDrive", os.path.expanduser("~\\OneDrive"))
+    if os.path.exists(onedrive_padrao):
+        pasta_padrao = os.path.join(onedrive_padrao, "Gestao_Empresarial_BD")
+        os.makedirs(pasta_padrao, exist_ok=True)
+        return pasta_padrao
+    return ""
+
+
+def garantir_pastas():
+    pasta = carregar_pasta_compartilhada()
+    if pasta:
+        os.makedirs(pasta, exist_ok=True)
+    os.makedirs(PASTA_RELATORIOS_TEMP, exist_ok=True)
+
+
+def obter_caminho_db(codigo_cc: str) -> str:
+    garantir_pastas()
+    pasta = carregar_pasta_compartilhada()
+    nome_arquivo = CENTROS_CUSTO[codigo_cc]["arquivo_db"]
+    return os.path.join(pasta, nome_arquivo)
+
+
+def obter_caminho_lock(codigo_cc: str) -> str:
+    garantir_pastas()
+    pasta = carregar_pasta_compartilhada()
+    nome_arquivo = CENTROS_CUSTO[codigo_cc]["arquivo_lock"]
+    return os.path.join(pasta, nome_arquivo)
+
+
+def obter_caminho_db_usuarios() -> str:
+    garantir_pastas()
+    pasta = carregar_pasta_compartilhada()
+    return os.path.join(pasta, "usuarios_sistema.db")
+
+
+def obter_caminho_lock_usuarios() -> str:
+    garantir_pastas()
+    pasta = carregar_pasta_compartilhada()
+    return os.path.join(pasta, "trava_usuarios.lock")
+
+
+================================================================================
+ARQUIVO: database.py
+================================================================================
+import sqlite3
+from datetime import datetime
+from config import obter_caminho_db
+from lock_manager import TravaOneDrive
+
+
+def inicializar_banco_cc(codigo_cc: str):
+    """Cria as tabelas administrativas e financeiras do Centro de Custo caso não existam."""
+    caminho_db = obter_caminho_db(codigo_cc)
+    with sqlite3.connect(caminho_db) as conn:
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS parceiros (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tipo_parceiro TEXT NOT NULL,
+                nome_razao TEXT NOT NULL,
+                cpf_cnpj TEXT,
+                telefone TEXT,
+                email TEXT,
+                cidade_uf TEXT,
+                observacoes TEXT,
+                criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS lancamentos_financeiros (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                data_lancamento TEXT NOT NULL,
+                data_iso TEXT NOT NULL,
+                tipo TEXT NOT NULL,
+                categoria TEXT NOT NULL,
+                descricao TEXT NOT NULL,
+                parceiro_nome TEXT,
+                valor REAL NOT NULL,
+                forma_pagamento TEXT NOT NULL,
+                status TEXT NOT NULL,
+                observacoes TEXT,
+                usuario_registro TEXT,
+                criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        conn.commit()
+
+
+def _converter_data_br_para_iso(data_br: str) -> str:
+    """Converte DD/MM/AAAA para AAAA-MM-DD para ordenação e filtros SQL."""
+    try:
+        dt = datetime.strptime(data_br.strip(), "%d/%m/%Y")
+        return dt.strftime("%Y-%m-%d")
+    except ValueError:
+        return datetime.now().strftime("%Y-%m-%d")
+
+
+# =====================================================================
+# CRUD DE PARCEIROS (CLIENTES E FORNECEDORES)
+# =====================================================================
+def salvar_parceiro(
+    codigo_cc: str,
+    tipo_parceiro: str,
+    nome_razao: str,
+    cpf_cnpj: str = "",
+    telefone: str = "",
+    email: str = "",
+    cidade_uf: str = "",
+    observacoes: str = "",
+    parceiro_id: int | None = None
+) -> tuple[bool, str]:
+    nome_razao = nome_razao.strip()
+    if not nome_razao:
+        return False, "O nome ou razão social é obrigatório."
+
+    try:
+        with TravaOneDrive(codigo_cc):
+            inicializar_banco_cc(codigo_cc)
+            caminho_db = obter_caminho_db(codigo_cc)
+            with sqlite3.connect(caminho_db) as conn:
+                cursor = conn.cursor()
+                if parceiro_id is None:
+                    cursor.execute("""
+                        INSERT INTO parceiros (
+                            tipo_parceiro, nome_razao, cpf_cnpj, telefone, email, cidade_uf, observacoes
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        tipo_parceiro.strip(),
+                        nome_razao,
+                        cpf_cnpj.strip(),
+                        telefone.strip(),
+                        email.strip(),
+                        cidade_uf.strip(),
+                        observacoes.strip()
+                    ))
+                    msg = "Cadastro realizado com sucesso!"
+                else:
+                    cursor.execute("""
+                        UPDATE parceiros
+                        SET tipo_parceiro = ?, nome_razao = ?, cpf_cnpj = ?,
+                            telefone = ?, email = ?, cidade_uf = ?, observacoes = ?
+                        WHERE id = ?
+                    """, (
+                        tipo_parceiro.strip(),
+                        nome_razao,
+                        cpf_cnpj.strip(),
+                        telefone.strip(),
+                        email.strip(),
+                        cidade_uf.strip(),
+                        observacoes.strip(),
+                        parceiro_id
+                    ))
+                    msg = "Cadastro atualizado com sucesso!"
+                conn.commit()
+        return True, msg
+    except Exception as e:
+        return False, f"Erro ao salvar parceiro: {str(e)}"
+
+
+def listar_parceiros(codigo_cc: str, filtro_tipo: str = "Todos", busca: str = "") -> list[dict]:
+    inicializar_banco_cc(codigo_cc)
+    caminho_db = obter_caminho_db(codigo_cc)
+
+    query = """
+        SELECT id, tipo_parceiro, nome_razao, cpf_cnpj, telefone, email, cidade_uf, observacoes
+        FROM parceiros
+        WHERE 1=1
+    """
+    params = []
+
+    if filtro_tipo and filtro_tipo != "Todos":
+        query += " AND (tipo_parceiro = ? OR tipo_parceiro = 'Ambos')"
+        params.append(filtro_tipo)
+
+    if busca.strip():
+        termo = f"%{busca.strip()}%"
+        query += " AND (nome_razao LIKE ? OR cpf_cnpj LIKE ? OR cidade_uf LIKE ?)"
+        params.extend([termo, termo, termo])
+
+    query += " ORDER BY nome_razao ASC"
+
+    with sqlite3.connect(caminho_db) as conn:
+        cursor = conn.cursor()
+        cursor.execute(query, params)
+        linhas = cursor.fetchall()
+
+    return [
+        {
+            "id": r[0],
+            "tipo_parceiro": r[1],
+            "nome_razao": r[2],
+            "cpf_cnpj": r[3] or "",
+            "telefone": r[4] or "",
+            "email": r[5] or "",
+            "cidade_uf": r[6] or "",
+            "observacoes": r[7] or ""
+        }
+        for r in linhas
+    ]
+
+
+def excluir_parceiro(codigo_cc: str, parceiro_id: int) -> tuple[bool, str]:
+    try:
+        with TravaOneDrive(codigo_cc):
+            caminho_db = obter_caminho_db(codigo_cc)
+            with sqlite3.connect(caminho_db) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM parceiros WHERE id = ?", (parceiro_id,))
+                conn.commit()
+        return True, "Cadastro excluído com sucesso!"
+    except Exception as e:
+        return False, f"Erro ao excluir parceiro: {str(e)}"
+
+
+# =====================================================================
+# CRUD DE LANÇAMENTOS FINANCEIROS / ADMINISTRATIVOS
+# =====================================================================
+def salvar_lancamento(
+    codigo_cc: str,
+    data_lancamento: str,
+    tipo: str,
+    categoria: str,
+    descricao: str,
+    parceiro_nome: str,
+    valor: float,
+    forma_pagamento: str,
+    status: str,
+    observacoes: str = "",
+    usuario_registro: str = "",
+    lancamento_id: int | None = None
+) -> tuple[bool, str]:
+    descricao = descricao.strip()
+    if not descricao:
+        return False, "Informe a descrição do lançamento."
+    if valor <= 0:
+        return False, "Informe um valor maior que zero."
+
+    data_iso = _converter_data_br_para_iso(data_lancamento)
+
+    try:
+        with TravaOneDrive(codigo_cc):
+            inicializar_banco_cc(codigo_cc)
+            caminho_db = obter_caminho_db(codigo_cc)
+            with sqlite3.connect(caminho_db) as conn:
+                cursor = conn.cursor()
+                if lancamento_id is None:
+                    cursor.execute("""
+                        INSERT INTO lancamentos_financeiros (
+                            data_lancamento, data_iso, tipo, categoria, descricao,
+                            parceiro_nome, valor, forma_pagamento, status,
+                            observacoes, usuario_registro
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        data_lancamento.strip(),
+                        data_iso,
+                        tipo.strip(),
+                        categoria.strip(),
+                        descricao,
+                        parceiro_nome.strip(),
+                        float(valor),
+                        forma_pagamento.strip(),
+                        status.strip(),
+                        observacoes.strip(),
+                        usuario_registro.strip()
+                    ))
+                    msg = "Lançamento registrado com sucesso!"
+                else:
+                    cursor.execute("""
+                        UPDATE lancamentos_financeiros
+                        SET data_lancamento = ?, data_iso = ?, tipo = ?, categoria = ?,
+                            descricao = ?, parceiro_nome = ?, valor = ?,
+                            forma_pagamento = ?, status = ?, observacoes = ?
+                        WHERE id = ?
+                    """, (
+                        data_lancamento.strip(),
+                        data_iso,
+                        tipo.strip(),
+                        categoria.strip(),
+                        descricao,
+                        parceiro_nome.strip(),
+                        float(valor),
+                        forma_pagamento.strip(),
+                        status.strip(),
+                        observacoes.strip(),
+                        lancamento_id
+                    ))
+                    msg = "Lançamento atualizado com sucesso!"
+                conn.commit()
+        return True, msg
+    except Exception as e:
+        return False, f"Erro ao salvar lançamento: {str(e)}"
+
+
+def listar_lancamentos(
+    codigo_cc: str,
+    data_inicio_br: str = "",
+    data_fim_br: str = "",
+    filtro_tipo: str = "Todos",
+    filtro_status: str = "Todos",
+    busca: str = ""
+) -> list[dict]:
+    inicializar_banco_cc(codigo_cc)
+    caminho_db = obter_caminho_db(codigo_cc)
+
+    query = """
+        SELECT id, data_lancamento, data_iso, tipo, categoria, descricao,
+               parceiro_nome, valor, forma_pagamento, status, observacoes, usuario_registro
+        FROM lancamentos_financeiros
+        WHERE 1=1
+    """
+    params = []
+
+    if data_inicio_br.strip():
+        query += " AND data_iso >= ?"
+        params.append(_converter_data_br_para_iso(data_inicio_br))
+
+    if data_fim_br.strip():
+        query += " AND data_iso <= ?"
+        params.append(_converter_data_br_para_iso(data_fim_br))
+
+    if filtro_tipo and filtro_tipo != "Todos":
+        query += " AND tipo = ?"
+        params.append(filtro_tipo)
+
+    if filtro_status and filtro_status != "Todos":
+        query += " AND status = ?"
+        params.append(filtro_status)
+
+    if busca.strip():
+        termo = f"%{busca.strip()}%"
+        query += " AND (descricao LIKE ? OR categoria LIKE ? OR parceiro_nome LIKE ?)"
+        params.extend([termo, termo, termo])
+
+    query += " ORDER BY data_iso DESC, id DESC"
+
+    with sqlite3.connect(caminho_db) as conn:
+        cursor = conn.cursor()
+        cursor.execute(query, params)
+        linhas = cursor.fetchall()
+
+    return [
+        {
+            "id": r[0],
+            "data_lancamento": r[1],
+            "data_iso": r[2],
+            "tipo": r[3],
+            "categoria": r[4],
+            "descricao": r[5],
+            "parceiro_nome": r[6] or "",
+            "valor": float(r[7]),
+            "forma_pagamento": r[8],
+            "status": r[9],
+            "observacoes": r[10] or "",
+            "usuario_registro": r[11] or ""
+        }
+        for r in linhas
+    ]
+
+
+def alternar_status_lancamento(codigo_cc: str, lancamento_id: int, novo_status: str) -> tuple[bool, str]:
+    try:
+        with TravaOneDrive(codigo_cc):
+            caminho_db = obter_caminho_db(codigo_cc)
+            with sqlite3.connect(caminho_db) as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "UPDATE lancamentos_financeiros SET status = ? WHERE id = ?",
+                    (novo_status, lancamento_id)
+                )
+                conn.commit()
+        return True, f"Status alterado para '{novo_status}'."
+    except Exception as e:
+        return False, f"Erro ao atualizar status: {str(e)}"
+
+
+def excluir_lancamento(codigo_cc: str, lancamento_id: int) -> tuple[bool, str]:
+    try:
+        with TravaOneDrive(codigo_cc):
+            caminho_db = obter_caminho_db(codigo_cc)
+            with sqlite3.connect(caminho_db) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM lancamentos_financeiros WHERE id = ?", (lancamento_id,))
+                conn.commit()
+        return True, "Lançamento excluído com sucesso!"
+    except Exception as e:
+        return False, f"Erro ao excluir lançamento: {str(e)}"
+
+
+def obter_resumo_financeiro(lancamentos: list[dict]) -> dict:
+    """Calcula totais consolidados a partir da lista filtrada."""
+    entradas_pagas = sum(
+        item["valor"] for item in lancamentos
+        if item["tipo"] == "Receita" and item["status"] == "Pago"
+    )
+    saidas_pagas = sum(
+        item["valor"] for item in lancamentos
+        if item["tipo"] == "Despesa" and item["status"] == "Pago"
+    )
+    a_receber = sum(
+        item["valor"] for item in lancamentos
+        if item["tipo"] == "Receita" and item["status"] == "Pendente"
+    )
+    a_pagar = sum(
+        item["valor"] for item in lancamentos
+        if item["tipo"] == "Despesa" and item["status"] == "Pendente"
+    )
+    saldo_realizado = entradas_pagas - saidas_pagas
+
+    return {
+        "entradas_pagas": entradas_pagas,
+        "saidas_pagas": saidas_pagas,
+        "saldo_realizado": saldo_realizado,
+        "a_receber": a_receber,
+        "a_pagar": a_pagar,
+        "total_registros": len(lancamentos)
+    }
+
+
+================================================================================
+ARQUIVO: gerador_pdf.py
+================================================================================
+import os
+from datetime import datetime
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib import colors
+from reportlab.lib.units import mm
+from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.enums import TA_LEFT, TA_RIGHT, TA_CENTER
+
+from config import CENTROS_CUSTO, PASTA_RELATORIOS_TEMP
+
+
+def _formatar_moeda(valor: float) -> str:
+    texto = f"{abs(valor):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    sinal = "- " if valor < 0 else ""
+    return f"{sinal}R$ {texto}"
+
+
+def _abrir_arquivo(caminho: str):
+    try:
+        if os.name == "nt":
+            os.startfile(caminho)
+    except Exception:
+        pass
+
+
+def gerar_relatorio_administrativo_pdf(
+    codigo_cc: str,
+    usuario_nome: str,
+    lancamentos: list,
+    resumo: dict,
+    filtros: dict | None = None,
+    abrir_automaticamente: bool = True,
+) -> str:
+    os.makedirs(PASTA_RELATORIOS_TEMP, exist_ok=True)
+
+    info_cc = CENTROS_CUSTO.get(codigo_cc, {"nome": codigo_cc})
+    nome_cc = info_cc["nome"]
+
+    if codigo_cc == "CC_01":
+        cor_primaria = colors.HexColor("#1D4ED8")
+        cor_suave = colors.HexColor("#EFF6FF")
+    else:
+        cor_primaria = colors.HexColor("#0F766E")
+        cor_suave = colors.HexColor("#F0FDFA")
+
+    cor_escura = colors.HexColor("#0F172A")
+    cor_texto = colors.HexColor("#334155")
+    cor_borda = colors.HexColor("#CBD5E1")
+    cor_zebra = colors.HexColor("#F8FAFC")
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    nome_arquivo = f"Relatorio_Administrativo_{codigo_cc}_{timestamp}.pdf"
+    caminho_pdf = os.path.join(PASTA_RELATORIOS_TEMP, nome_arquivo)
+
+    doc = SimpleDocTemplate(
+        caminho_pdf,
+        pagesize=landscape(A4),
+        leftMargin=14 * mm,
+        rightMargin=14 * mm,
+        topMargin=14 * mm,
+        bottomMargin=14 * mm,
+        title=f"Relatório Administrativo - {nome_cc}",
+    )
+
+    estilos = getSampleStyleSheet()
+    estilo_titulo = ParagraphStyle(
+        "TituloRelatorio",
+        parent=estilos["Heading1"],
+        fontName="Helvetica-Bold",
+        fontSize=15,
+        textColor=colors.white,
+        alignment=TA_LEFT,
+        spaceAfter=2,
+    )
+    estilo_subtitulo = ParagraphStyle(
+        "SubtituloRelatorio",
+        parent=estilos["Normal"],
+        fontName="Helvetica",
+        fontSize=9,
+        textColor=colors.HexColor("#E2E8F0"),
+        alignment=TA_LEFT,
+    )
+    estilo_secao = ParagraphStyle(
+        "SecaoRelatorio",
+        parent=estilos["Heading2"],
+        fontName="Helvetica-Bold",
+        fontSize=10,
+        textColor=cor_escura,
+        spaceBefore=6,
+        spaceAfter=4,
+    )
+    estilo_celula = ParagraphStyle(
+        "CelulaTabela",
+        parent=estilos["Normal"],
+        fontName="Helvetica",
+        fontSize=8,
+        leading=10,
+        textColor=cor_texto,
+    )
+    estilo_celula_dir = ParagraphStyle(
+        "CelulaTabelaDir",
+        parent=estilo_celula,
+        alignment=TA_RIGHT,
+    )
+    estilo_celula_centro = ParagraphStyle(
+        "CelulaTabelaCentro",
+        parent=estilo_celula,
+        alignment=TA_CENTER,
+    )
+    estilo_cabecalho_tab = ParagraphStyle(
+        "CabecalhoTabela",
+        parent=estilos["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=8,
+        textColor=colors.white,
+        alignment=TA_LEFT,
+    )
+    estilo_cabecalho_dir = ParagraphStyle(
+        "CabecalhoTabelaDir",
+        parent=estilo_cabecalho_tab,
+        alignment=TA_RIGHT,
+    )
+    estilo_cabecalho_centro = ParagraphStyle(
+        "CabecalhoTabelaCentro",
+        parent=estilo_cabecalho_tab,
+        alignment=TA_CENTER,
+    )
+
+    elementos = []
+
+    data_emissao = datetime.now().strftime("%d/%m/%Y às %H:%M")
+    cabecalho_data = [
+        [
+            Paragraph(f"RELATÓRIO FINANCEIRO E ADMINISTRATIVO — {nome_cc.upper()}", estilo_titulo),
+            Paragraph(f"<b>Emissão:</b> {data_emissao}<br/><b>Operador:</b> {usuario_nome}", estilo_subtitulo),
+        ],
+        [
+            Paragraph("Sistema de Gestão Integrada • Controle por Centro de Custo", estilo_subtitulo),
+            "",
+        ],
+    ]
+    tabela_cabecalho = Table(cabecalho_data, colWidths=[195 * mm, 74 * mm])
+    tabela_cabecalho.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), cor_primaria),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                ("TOPPADDING", (0, 0), (-1, 0), 9),
+                ("BOTTOMPADDING", (0, -1), (-1, -1), 9),
+                ("SPAN", (1, 0), (1, 1)),
+            ]
+        )
+    )
+    elementos.append(tabela_cabecalho)
+    elementos.append(Spacer(1, 5 * mm))
+
+    if filtros:
+        partes_filtro = []
+        if filtros.get("data_inicio"):
+            partes_filtro.append(f"De: {filtros['data_inicio']}")
+        if filtros.get("data_fim"):
+            partes_filtro.append(f"Até: {filtros['data_fim']}")
+        if filtros.get("tipo") and filtros["tipo"] != "Todos":
+            partes_filtro.append(f"Tipo: {filtros['tipo']}")
+        if filtros.get("status") and filtros["status"] != "Todos":
+            partes_filtro.append(f"Status: {filtros['status']}")
+        if filtros.get("busca"):
+            partes_filtro.append(f"Busca: '{filtros['busca']}'")
+
+        texto_filtros = " | ".join(partes_filtro) if partes_filtro else "Sem filtros restritivos (todos os registros)"
+        elementos.append(
+            Paragraph(f"<b>Filtros aplicados:</b> {texto_filtros}", estilo_celula)
+        )
+        elementos.append(Spacer(1, 4 * mm))
+
+    entradas = resumo.get("entradas", 0.0)
+    saidas = resumo.get("saidas", 0.0)
+    saldo = resumo.get("saldo", 0.0)
+    pendentes = resumo.get("pendentes_receber", 0.0) - resumo.get("pendentes_pagar", 0.0)
+
+    dados_resumo = [
+        [
+            Paragraph("<b>ENTRADAS (RECEITAS)</b>", estilo_celula_centro),
+            Paragraph("<b>SAÍDAS (DESPESAS)</b>", estilo_celula_centro),
+            Paragraph("<b>SALDO REALIZADO</b>", estilo_celula_centro),
+            Paragraph("<b>SALDO PENDENTE</b>", estilo_celula_centro),
+        ],
+        [
+            Paragraph(f"<font color='#15803D' size='11'><b>{_formatar_moeda(entradas)}</b></font>", estilo_celula_centro),
+            Paragraph(f"<font color='#B91C1C' size='11'><b>{_formatar_moeda(saidas)}</b></font>", estilo_celula_centro),
+            Paragraph(f"<font color='#0F172A' size='11'><b>{_formatar_moeda(saldo)}</b></font>", estilo_celula_centro),
+            Paragraph(f"<font color='#B45309' size='11'><b>{_formatar_moeda(pendentes)}</b></font>", estilo_celula_centro),
+        ],
+    ]
+    tabela_resumo = Table(dados_resumo, colWidths=[67.25 * mm] * 4)
+    tabela_resumo.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), cor_suave),
+                ("BACKGROUND", (0, 1), (-1, 1), colors.white),
+                ("BOX", (0, 0), (-1, -1), 0.8, cor_borda),
+                ("INNERGRID", (0, 0), (-1, -1), 0.5, cor_borda),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    elementos.append(tabela_resumo)
+    elementos.append(Spacer(1, 5 * mm))
+
+    elementos.append(
+        Paragraph(f"Detalhamento dos Lançamentos ({len(lancamentos)} registros)", estilo_secao)
+    )
+
+    linhas_tabela = [
+        [
+            Paragraph("Data", estilo_cabecalho_centro),
+            Paragraph("Tipo", estilo_cabecalho_centro),
+            Paragraph("Categoria", estilo_cabecalho_tab),
+            Paragraph("Descrição", estilo_cabecalho_tab),
+            Paragraph("Cliente / Fornecedor", estilo_cabecalho_tab),
+            Paragraph("Pagamento", estilo_cabecalho_centro),
+            Paragraph("Status", estilo_cabecalho_centro),
+            Paragraph("Valor", estilo_cabecalho_dir),
+        ]
+    ]
+
+    if not lancamentos:
+        linhas_tabela.append(
+            [
+                Paragraph("Nenhum lançamento encontrado para os filtros informados.", estilo_celula_centro),
+                "", "", "", "", "", "", "",
+            ]
+        )
+    else:
+        for item in lancamentos:
+            cor_valor = "#15803D" if item["tipo"] == "Receita" else "#B91C1C"
+            linhas_tabela.append(
+                [
+                    Paragraph(item.get("data_lancamento", ""), estilo_celula_centro),
+                    Paragraph(item.get("tipo", ""), estilo_celula_centro),
+                    Paragraph(item.get("categoria", ""), estilo_celula),
+                    Paragraph(item.get("descricao", ""), estilo_celula),
+                    Paragraph(item.get("parceiro_nome") or "-", estilo_celula),
+                    Paragraph(item.get("forma_pagamento") or "-", estilo_celula_centro),
+                    Paragraph(item.get("status") or "-", estilo_celula_centro),
+                    Paragraph(
+                        f"<font color='{cor_valor}'><b>{_formatar_moeda(float(item.get('valor', 0)))}</b></font>",
+                        estilo_celula_dir,
+                    ),
+                ]
+            )
+
+    larguras = [22 * mm, 20 * mm, 34 * mm, 64 * mm, 48 * mm, 26 * mm, 22 * mm, 33 * mm]
+    tabela_dados = Table(linhas_tabela, colWidths=larguras, repeatRows=1)
+
+    estilo_tab = [
+        ("BACKGROUND", (0, 0), (-1, 0), cor_escura),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("GRID", (0, 0), (-1, -1), 0.4, cor_borda),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+    ]
+
+    if not lancamentos:
+        estilo_tab.append(("SPAN", (0, 1), (-1, 1)))
+    else:
+        for idx in range(1, len(linhas_tabela)):
+            if idx % 2 == 0:
+                estilo_tab.append(("BACKGROUND", (0, idx), (-1, idx), cor_zebra))
+
+    tabela_dados.setStyle(TableStyle(estilo_tab))
+    elementos.append(tabela_dados)
+
+    doc.build(elementos)
+
+    if abrir_automaticamente:
+        _abrir_arquivo(caminho_pdf)
+
+    return caminho_pdf
+
+
+================================================================================
+ARQUIVO: lock_manager.py
+================================================================================
+import os
+import time
+import socket
+from config import (
+    obter_caminho_lock,
+    TEMPO_ESPERA_TENTATIVA,
+    MAX_TENTATIVAS_LOCK,
+    TEMPO_EXPIRACAO_LOCK,
+    ATRASO_POS_GRAVACAO
+)
+
+class ErroConcorrenciaOneDrive(Exception):
+    """Exceção disparada quando o banco permanece ocupado por outro usuário."""
+    pass
+
+
+class TravaOneDrive:
+    """
+    Gerenciador de contexto (usado com 'with') para garantir exclusividade
+    de escrita no banco de dados SQLite dentro da pasta do OneDrive.
+    """
+    def __init__(self, codigo_cc: str):
+        self.codigo_cc = codigo_cc
+        self.caminho_lock = obter_caminho_lock(codigo_cc)
+        self.nome_maquina = socket.gethostname()
+        self.trava_adquirida = False
+
+    def _trava_expirada(self) -> bool:
+        """Verifica se o arquivo de trava é antigo (provável travamento de outro PC)."""
+        try:
+            tempo_modificacao = os.path.getmtime(self.caminho_lock)
+            idade_arquivo = time.time() - tempo_modificacao
+            return idade_arquivo > TEMPO_EXPIRACAO_LOCK
+        except FileNotFoundError:
+            return True
+
+    def adquirir(self):
+        """Tenta criar o arquivo de trava com atraso entre tentativas."""
+        tentativas = 0
+
+        while tentativas < MAX_TENTATIVAS_LOCK:
+            if os.path.exists(self.caminho_lock):
+                if self._trava_expirada():
+                    try:
+                        os.remove(self.caminho_lock)
+                    except OSError:
+                        pass
+                else:
+                    tentativas += 1
+                    time.sleep(TEMPO_ESPERA_TENTATIVA)
+                    continue
+
+            try:
+                with open(self.caminho_lock, "x", encoding="utf-8") as f:
+                    f.write(f"USUARIO_PC={self.nome_maquina}\n")
+                    f.write(f"TIMESTAMP={time.time()}\n")
+                self.trava_adquirida = True
+                return True
+            except FileExistsError:
+                tentativas += 1
+                time.sleep(TEMPO_ESPERA_TENTATIVA)
+
+        raise ErroConcorrenciaOneDrive(
+            "O banco de dados está ocupado por outro computador no momento. "
+            "Aguarde alguns segundos para a sincronização do OneDrive e tente novamente."
+        )
+
+    def liberar(self):
+        """Aguarda um breve atraso para sincronização e remove o arquivo de trava."""
+        if self.trava_adquirida:
+            time.sleep(ATRASO_POS_GRAVACAO)
+            try:
+                if os.path.exists(self.caminho_lock):
+                    os.remove(self.caminho_lock)
+            except OSError:
+                pass
+            finally:
+                self.trava_adquirida = False
+
+    def __enter__(self):
+        self.adquirir()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.liberar()
+
+
+================================================================================
+ARQUIVO: main.py
+================================================================================
+import customtkinter as ctk
+from tela_login import TelaLoginFrame
+from tela_principal import TelaPrincipalFrame
+
+
+class AppGestao(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+
+        ctk.set_appearance_mode("Light")
+        ctk.set_default_color_theme("blue")
+
+        self.title("Sistema de Gestão Integrada")
+        self.geometry("1150x700")
+        self.minsize(950, 600)
+
+        self.usuario_logado = None
+        self.codigo_cc_atual = None
+        self.tela_atual = None
+
+        self.mostrar_tela_login()
+
+    def limpar_tela(self):
+        if self.tela_atual is not None:
+            self.tela_atual.destroy()
+            self.tela_atual = None
+
+    def mostrar_tela_login(self):
+        self.limpar_tela()
+        self.usuario_logado = None
+        self.codigo_cc_atual = None
+        self.tela_atual = TelaLoginFrame(self, ao_iniciar_sistema=self.abrir_tela_principal)
+        self.tela_atual.pack(fill="both", expand=True)
+
+    def abrir_tela_principal(self, usuario: dict, codigo_cc: str):
+        self.limpar_tela()
+        self.usuario_logado = usuario
+        self.codigo_cc_atual = codigo_cc
+        self.tela_atual = TelaPrincipalFrame(
+            self,
+            usuario=usuario,
+            codigo_cc=codigo_cc,
+            ao_voltar_login=self.mostrar_tela_login
+        )
+        self.tela_atual.pack(fill="both", expand=True)
+
+
+if __name__ == "__main__":
+    app = AppGestao()
+    app.mainloop()
+
+
+================================================================================
+ARQUIVO: mod_adm_parceiros.py
+================================================================================
+import tkinter as tk
+from tkinter import messagebox
+import customtkinter as ctk
+
+from componentes_ui import EntradaCpfCnpj
+from database import (
+    listar_parceiros,
+    salvar_parceiro,
+    excluir_parceiro,
+)
+from lock_manager import ErroConcorrenciaOneDrive
+
+
+class AbaParceirosFrame(ctk.CTkFrame):
+    """Submódulo de cadastro e gestão de Clientes e Fornecedores."""
+
+    def __init__(self, master, codigo_cc: str, cor_cc: str, ao_atualizar_parceiros=None):
+        super().__init__(master, fg_color="transparent")
+        self.codigo_cc = codigo_cc
+        self.cor_cc = cor_cc
+        self.ao_atualizar_parceiros = ao_atualizar_parceiros
+        self.id_em_edicao = None
+        self.registros_cache = []
+
+        self._construir_interface()
+        self.recarregar_lista()
+
+    def _construir_interface(self):
+        # =====================================================================
+        # CARD SUPERIOR: FORMULÁRIO DE CADASTRO / EDIÇÃO
+        # =====================================================================
+        card_form = ctk.CTkFrame(
+            self,
+            fg_color="#FFFFFF",
+            corner_radius=12,
+            border_width=1,
+            border_color="#E2E8F0",
+        )
+        card_form.pack(fill="x", pady=(0, 14))
+
+        topo_form = ctk.CTkFrame(card_form, fg_color="transparent")
+        topo_form.pack(fill="x", padx=20, pady=(14, 8))
+
+        self.lbl_titulo_form = ctk.CTkLabel(
+            topo_form,
+            text="Novo Cliente / Fornecedor",
+            font=ctk.CTkFont(size=15, weight="bold"),
+            text_color="#0F172A",
+        )
+        self.lbl_titulo_form.pack(side="left")
+
+        self.btn_cancelar_edicao = ctk.CTkButton(
+            topo_form,
+            text="Cancelar Edição",
+            width=130,
+            height=28,
+            corner_radius=6,
+            fg_color="#E2E8F0",
+            hover_color="#CBD5E1",
+            text_color="#0F172A",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._limpar_formulario,
+        )
+
+        # Linha 1 de campos
+        linha1 = ctk.CTkFrame(card_form, fg_color="transparent")
+        linha1.pack(fill="x", padx=20, pady=(4, 8))
+
+        # Tipo
+        col_tipo = ctk.CTkFrame(linha1, fg_color="transparent")
+        col_tipo.pack(side="left", padx=(0, 12))
+        ctk.CTkLabel(
+            col_tipo, text="Tipo *", font=ctk.CTkFont(size=11, weight="bold"), text_color="#334155"
+        ).pack(anchor="w", pady=(0, 3))
+        self.combo_tipo = ctk.CTkComboBox(
+            col_tipo,
+            values=["Cliente", "Fornecedor", "Ambos"],
+            width=140,
+            height=36,
+            corner_radius=8,
+            fg_color="#F8FAFC",
+            border_color="#CBD5E1",
+            text_color="#0F172A",
+            state="readonly",
+        )
+        self.combo_tipo.set("Cliente")
+        self.combo_tipo.pack()
+
+        # Nome / Razão Social
+        col_nome = ctk.CTkFrame(linha1, fg_color="transparent")
+        col_nome.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        ctk.CTkLabel(
+            col_nome, text="Nome / Razão Social *", font=ctk.CTkFont(size=11, weight="bold"), text_color="#334155"
+        ).pack(anchor="w", pady=(0, 3))
+        self.entry_nome = ctk.CTkEntry(
+            col_nome,
+            placeholder_text="Ex: Metalúrgica Alfa Ltda",
+            height=36,
+            corner_radius=8,
+            fg_color="#F8FAFC",
+            border_color="#CBD5E1",
+            text_color="#0F172A",
+        )
+        self.entry_nome.pack(fill="x")
+
+        # CPF / CNPJ com pontuação e validação automática
+        col_doc = ctk.CTkFrame(linha1, fg_color="transparent")
+        col_doc.pack(side="left")
+        ctk.CTkLabel(
+            col_doc, text="CPF / CNPJ (Validação Automática)", font=ctk.CTkFont(size=11, weight="bold"), text_color="#334155"
+        ).pack(anchor="w", pady=(0, 3))
+        self.entry_documento = EntradaCpfCnpj(col_doc, width=210, height=36)
+        self.entry_documento.pack()
+
+        # Linha 2 de campos
+        linha2 = ctk.CTkFrame(card_form, fg_color="transparent")
+        linha2.pack(fill="x", padx=20, pady=(0, 16))
+
+        # Telefone
+        col_tel = ctk.CTkFrame(linha2, fg_color="transparent")
+        col_tel.pack(side="left", padx=(0, 12))
+        ctk.CTkLabel(
+            col_tel, text="Telefone / WhatsApp", font=ctk.CTkFont(size=11, weight="bold"), text_color="#334155"
+        ).pack(anchor="w", pady=(0, 3))
+        self.entry_telefone = ctk.CTkEntry(
+            col_tel,
+            placeholder_text="(00) 00000-0000",
+            width=165,
+            height=36,
+            corner_radius=8,
+            fg_color="#F8FAFC",
+            border_color="#CBD5E1",
+            text_color="#0F172A",
+        )
+        self.entry_telefone.pack()
+
+        # E-mail
+        col_email = ctk.CTkFrame(linha2, fg_color="transparent")
+        col_email.pack(side="left", padx=(0, 12))
+        ctk.CTkLabel(
+            col_email, text="E-mail", font=ctk.CTkFont(size=11, weight="bold"), text_color="#334155"
+        ).pack(anchor="w", pady=(0, 3))
+        self.entry_email = ctk.CTkEntry(
+            col_email,
+            placeholder_text="contato@empresa.com.br",
+            width=220,
+            height=36,
+            corner_radius=8,
+            fg_color="#F8FAFC",
+            border_color="#CBD5E1",
+            text_color="#0F172A",
+        )
+        self.entry_email.pack()
+
+        # Observações
+        col_obs = ctk.CTkFrame(linha2, fg_color="transparent")
+        col_obs.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        ctk.CTkLabel(
+            col_obs, text="Observações / Endereço", font=ctk.CTkFont(size=11, weight="bold"), text_color="#334155"
+        ).pack(anchor="w", pady=(0, 3))
+        self.entry_obs = ctk.CTkEntry(
+            col_obs,
+            placeholder_text="Cidade, contato principal, condições...",
+            height=36,
+            corner_radius=8,
+            fg_color="#F8FAFC",
+            border_color="#CBD5E1",
+            text_color="#0F172A",
+        )
+        self.entry_obs.pack(fill="x")
+
+        # Botão Salvar
+        col_btn = ctk.CTkFrame(linha2, fg_color="transparent")
+        col_btn.pack(side="right")
+        ctk.CTkLabel(col_btn, text=" ", font=ctk.CTkFont(size=11)).pack(pady=(0, 3))
+        self.btn_salvar = ctk.CTkButton(
+            col_btn,
+            text="💾  Salvar Cadastro",
+            width=155,
+            height=36,
+            corner_radius=8,
+            fg_color=self.cor_cc,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._salvar,
+        )
+        self.btn_salvar.pack()
+
+        # =====================================================================
+        # CARD INFERIOR: BUSCA E LISTAGEM
+        # =====================================================================
+        card_lista = ctk.CTkFrame(
+            self,
+            fg_color="#FFFFFF",
+            corner_radius=12,
+            border_width=1,
+            border_color="#E2E8F0",
+        )
+        card_lista.pack(fill="both", expand=True)
+
+        barra_busca = ctk.CTkFrame(card_lista, fg_color="transparent")
+        barra_busca.pack(fill="x", padx=20, pady=(14, 10))
+
+        ctk.CTkLabel(
+            barra_busca,
+            text="Parceiros Cadastrados",
+            font=ctk.CTkFont(size=15, weight="bold"),
+            text_color="#0F172A",
+        ).pack(side="left")
+
+        self.combo_filtro_tipo = ctk.CTkComboBox(
+            barra_busca,
+            values=["Todos", "Cliente", "Fornecedor", "Ambos"],
+            width=130,
+            height=34,
+            corner_radius=8,
+            fg_color="#F8FAFC",
+            border_color="#CBD5E1",
+            text_color="#0F172A",
+            state="readonly",
+            command=lambda _: self.recarregar_lista(),
+        )
+        self.combo_filtro_tipo.set("Todos")
+        self.combo_filtro_tipo.pack(side="right", padx=(8, 0))
+
+        self.entry_busca = ctk.CTkEntry(
+            barra_busca,
+            placeholder_text="🔍 Filtrar por nome ou CPF/CNPJ...",
+            width=260,
+            height=34,
+            corner_radius=8,
+            fg_color="#F8FAFC",
+            border_color="#CBD5E1",
+            text_color="#0F172A",
+        )
+        self.entry_busca.pack(side="right")
+        self.entry_busca.bind("<KeyRelease>", lambda _: self.recarregar_lista())
+
+        # Cabeçalho da tabela
+        cabecalho = ctk.CTkFrame(card_lista, fg_color="#F1F5F9", corner_radius=6, height=34)
+        cabecalho.pack(fill="x", padx=20, pady=(0, 4))
+        cabecalho.pack_propagate(False)
+
+        colunas = [
+            ("TIPO", 100),
+            ("NOME / RAZÃO SOCIAL", 240),
+            ("CPF / CNPJ", 155),
+            ("TELEFONE", 130),
+            ("E-MAIL", 180),
+            ("AÇÕES", 110),
+        ]
+        for titulo, largura in colunas:
+            lbl = ctk.CTkLabel(
+                cabecalho,
+                text=titulo,
+                width=largura,
+                anchor="w",
+                font=ctk.CTkFont(size=10, weight="bold"),
+                text_color="#475569",
+            )
+            lbl.pack(side="left", padx=6)
+
+        self.scroll_lista = ctk.CTkScrollableFrame(card_lista, fg_color="transparent")
+        self.scroll_lista.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+
+    def _limpar_formulario(self):
+        self.id_em_edicao = None
+        self.lbl_titulo_form.configure(text="Novo Cliente / Fornecedor")
+        self.btn_salvar.configure(text="💾  Salvar Cadastro")
+        self.btn_cancelar_edicao.pack_forget()
+
+        self.combo_tipo.set("Cliente")
+        self.entry_nome.delete(0, "end")
+        self.entry_documento.limpar()
+        self.entry_telefone.delete(0, "end")
+        self.entry_email.delete(0, "end")
+        self.entry_obs.delete(0, "end")
+
+    def _carregar_para_edicao(self, item: dict):
+        self.id_em_edicao = item["id"]
+        self.lbl_titulo_form.configure(text=f"Editando Cadastro #{item['id']}")
+        self.btn_salvar.configure(text="✔  Atualizar Cadastro")
+        self.btn_cancelar_edicao.pack(side="right")
+
+        self.combo_tipo.set(item.get("tipo") or "Cliente")
+        self.entry_nome.delete(0, "end")
+        self.entry_nome.insert(0, item.get("nome") or "")
+        self.entry_documento.definir_documento(item.get("documento") or "")
+        self.entry_telefone.delete(0, "end")
+        self.entry_telefone.insert(0, item.get("telefone") or "")
+        self.entry_email.delete(0, "end")
+        self.entry_email.insert(0, item.get("email") or "")
+        self.entry_obs.delete(0, "end")
+        self.entry_obs.insert(0, item.get("observacoes") or "")
+
+    def _salvar(self):
+        nome = self.entry_nome.get().strip()
+        if not nome:
+            messagebox.showwarning("Campo Obrigatório", "Informe o Nome ou Razão Social.")
+            self.entry_nome.focus()
+            return
+
+        doc_valido, msg_doc = self.entry_documento.validar()
+        if not doc_valido:
+            messagebox.showwarning("Documento Inválido", msg_doc)
+            self.entry_documento.focus()
+            return
+
+        dados = {
+            "tipo": self.combo_tipo.get(),
+            "nome": nome,
+            "documento": self.entry_documento.obter_texto_formatado(),
+            "telefone": self.entry_telefone.get().strip(),
+            "email": self.entry_email.get().strip(),
+            "observacoes": self.entry_obs.get().strip(),
+        }
+
+        try:
+            salvar_parceiro(self.codigo_cc, dados, parceiro_id=self.id_em_edicao)
+            msg = "Cadastro atualizado com sucesso!" if self.id_em_edicao else "Cadastro salvo com sucesso!"
+            self._limpar_formulario()
+            self.recarregar_lista()
+            if self.ao_atualizar_parceiros:
+                self.ao_atualizar_parceiros()
+            messagebox.showinfo("Sucesso", msg)
+        except ErroConcorrenciaOneDrive as e:
+            messagebox.showwarning("Banco Ocupado", str(e))
+        except Exception as e:
+            messagebox.showerror("Erro ao Salvar", f"Não foi possível salvar o cadastro:
+{e}")
+
+    def _excluir(self, item: dict):
+        confirmar = messagebox.askyesno(
+            "Confirmar Exclusão",
+            f"Deseja realmente excluir o cadastro de '{item['nome']}'?",
+        )
+        if not confirmar:
+            return
+
+        try:
+            excluir_parceiro(self.codigo_cc, item["id"])
+            if self.id_em_edicao == item["id"]:
+                self._limpar_formulario()
+            self.recarregar_lista()
+            if self.ao_atualizar_parceiros:
+                self.ao_atualizar_parceiros()
+        except ErroConcorrenciaOneDrive as e:
+            messagebox.showwarning("Banco Ocupado", str(e))
+        except Exception as e:
+            messagebox.showerror("Erro ao Excluir", f"Falha ao excluir registro:
+{e}")
+
+    def recarregar_lista(self):
+        for widget in self.scroll_lista.winfo_children():
+            widget.destroy()
+
+        filtro_tipo = self.combo_filtro_tipo.get()
+        termo = self.entry_busca.get().strip()
+
+        try:
+            self.registros_cache = listar_parceiros(self.codigo_cc, filtro_tipo=filtro_tipo, termo_busca=termo)
+        except Exception as e:
+            ctk.CTkLabel(
+                self.scroll_lista, text=f"Erro ao carregar dados: {e}", text_color="#DC2626"
+            ).pack(pady=20)
+            return
+
+        if not self.registros_cache:
+            ctk.CTkLabel(
+                self.scroll_lista,
+                text="Nenhum cliente ou fornecedor encontrado para os filtros informados.",
+                font=ctk.CTkFont(size=12),
+                text_color="#64748B",
+            ).pack(pady=28)
+            return
+
+        for idx, item in enumerate(self.registros_cache):
+            bg = "#FFFFFF" if idx % 2 == 0 else "#F8FAFC"
+            linha = ctk.CTkFrame(self.scroll_lista, fg_color=bg, corner_radius=6, height=38)
+            linha.pack(fill="x", pady=2)
+            linha.pack_propagate(False)
+
+            tipo = item.get("tipo", "Cliente")
+            cor_badge = "#DBEAFE" if tipo == "Cliente" else ("#FEF3C7" if tipo == "Fornecedor" else "#E0E7FF")
+            cor_txt = "#1E40AF" if tipo == "Cliente" else ("#92400E" if tipo == "Fornecedor" else "#3730A3")
+
+            box_tipo = ctk.CTkFrame(linha, width=100, height=24, fg_color="transparent")
+            box_tipo.pack(side="left", padx=6)
+            box_tipo.pack_propagate(False)
+
+            pill = ctk.CTkFrame(box_tipo, fg_color=cor_badge, corner_radius=6)
+            pill.pack(anchor="w", pady=1)
+            ctk.CTkLabel(
+                pill, text=tipo, font=ctk.CTkFont(size=10, weight="bold"), text_color=cor_txt
+            ).pack(padx=8, pady=1)
+
+            ctk.CTkLabel(
+                linha,
+                text=item.get("nome", ""),
+                width=240,
+                anchor="w",
+                font=ctk.CTkFont(size=12, weight="bold"),
+                text_color="#0F172A",
+            ).pack(side="left", padx=6)
+
+            ctk.CTkLabel(
+                linha,
+                text=item.get("documento") or "—",
+                width=155,
+                anchor="w",
+                font=ctk.CTkFont(size=11),
+                text_color="#334155",
+            ).pack(side="left", padx=6)
+
+            ctk.CTkLabel(
+                linha,
+                text=item.get("telefone") or "—",
+                width=130,
+                anchor="w",
+                font=ctk.CTkFont(size=11),
+                text_color="#334155",
+            ).pack(side="left", padx=6)
+
+            ctk.CTkLabel(
+                linha,
+                text=item.get("email") or "—",
+                width=180,
+                anchor="w",
+                font=ctk.CTkFont(size=11),
+                text_color="#475569",
+            ).pack(side="left", padx=6)
+
+            box_acoes = ctk.CTkFrame(linha, width=110, fg_color="transparent")
+            box_acoes.pack(side="left", padx=6)
+
+            ctk.CTkButton(
+                box_acoes,
+                text="✏️",
+                width=34,
+                height=26,
+                corner_radius=6,
+                fg_color="#E2E8F0",
+                hover_color="#CBD5E1",
+                text_color="#0F172A",
+                command=lambda r=item: self._carregar_para_edicao(r),
+            ).pack(side="left", padx=(0, 6))
+
+            ctk.CTkButton(
+                box_acoes,
+                text="🗑️",
+                width=34,
+                height=26,
+                corner_radius=6,
+                fg_color="#FEE2E2",
+                hover_color="#FECACA",
+                text_color="#B91C1C",
+                command=lambda r=item: self._excluir(r),
+            ).pack(side="left")
+
+
+================================================================================
+ARQUIVO: tela_login.py
+================================================================================
+import os
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import customtkinter as ctk
+
+from config import (
+    NOME_SISTEMA,
+    VERSAO,
+    CENTROS_CUSTO,
+    carregar_pasta_compartilhada,
+    salvar_pasta_compartilhada,
+)
+from auth_db import cadastrar_usuario, autenticar_usuario
+
+
+class TelaLoginFrame(ctk.CTkFrame):
+    def __init__(self, master, ao_iniciar_sistema):
+        super().__init__(master, fg_color="#F8FAFC")
+        self.ao_iniciar_sistema = ao_iniciar_sistema
+        self.usuario_logado = None
+        self.pasta_atual = carregar_pasta_compartilhada()
+
+        self._construir_interface()
+
+    def _construir_interface(self):
+        # =====================================================================
+        # PAINEL ESQUERDO (260px - Identidade Institucional Escura #0F172A)
+        # =====================================================================
+        painel_esquerdo = ctk.CTkFrame(
+            self,
+            width=260,
+            corner_radius=0,
+            fg_color="#0F172A",
+        )
+        painel_esquerdo.pack(side="left", fill="y")
+        painel_esquerdo.pack_propagate(False)
+
+        conteudo_esq = ctk.CTkFrame(painel_esquerdo, fg_color="transparent")
+        conteudo_esq.place(relx=0.5, rely=0.46, anchor="center", relwidth=0.82)
+
+        badge = ctk.CTkFrame(
+            conteudo_esq,
+            fg_color="#1E293B",
+            corner_radius=20,
+            border_width=1,
+            border_color="#334155",
+        )
+        badge.pack(anchor="w", pady=(0, 14))
+
+        ctk.CTkLabel(
+            badge,
+            text="●  SISTEMA INTEGRADO",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color="#93C5FD",
+        ).pack(padx=12, pady=4)
+
+        ctk.CTkLabel(
+            conteudo_esq,
+            text="Gestão\nEmpresarial",
+            font=ctk.CTkFont(size=24, weight="bold"),
+            text_color="#F8FAFC",
+            justify="left",
+        ).pack(anchor="w", pady=(0, 10))
+
+        ctk.CTkLabel(
+            conteudo_esq,
+            text="Controle financeiro, orçamentos e manutenção de máquinas unificados por centro de custo.",
+            font=ctk.CTkFont(size=12),
+            text_color="#94A3B8",
+            wraplength=210,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 22))
+
+        for cc_nome in ("SP Lasercut", "Movile"):
+            item = ctk.CTkFrame(conteudo_esq, fg_color="transparent")
+            item.pack(anchor="w", pady=3)
+            ctk.CTkLabel(
+                item,
+                text="✦",
+                font=ctk.CTkFont(size=11, weight="bold"),
+                text_color="#60A5FA",
+            ).pack(side="left", padx=(0, 8))
+            ctk.CTkLabel(
+                item,
+                text=cc_nome,
+                font=ctk.CTkFont(size=12, weight="bold"),
+                text_color="#E2E8F0",
+            ).pack(side="left")
+
+        ctk.CTkLabel(
+            painel_esquerdo,
+            text=f"v{VERSAO} • Sincronização Segura OneDrive",
+            font=ctk.CTkFont(size=10),
+            text_color="#64748B",
+        ).pack(side="bottom", anchor="w", padx=22, pady=16)
+
+        # =====================================================================
+        # ÁREA DIREITA (Fundo Claro #F8FAFC + Cartão Central)
+        # =====================================================================
+        painel_direito = ctk.CTkFrame(self, fg_color="#F8FAFC", corner_radius=0)
+        painel_direito.pack(side="right", fill="both", expand=True)
+
+        # Barra superior com status e botão da pasta compartilhada
+        top_bar = ctk.CTkFrame(painel_direito, fg_color="transparent")
+        top_bar.pack(fill="x", padx=28, pady=(18, 0))
+
+        self.lbl_caminho_pasta = ctk.CTkLabel(
+            top_bar,
+            text=self._texto_status_pasta(),
+            font=ctk.CTkFont(size=12),
+            text_color="#475569",
+        )
+        self.lbl_caminho_pasta.pack(side="left")
+
+        self.btn_pasta = ctk.CTkButton(
+            top_bar,
+            text="📁 Pasta Compartilhada",
+            width=180,
+            height=34,
+            corner_radius=8,
+            fg_color="#FFFFFF",
+            hover_color="#E2E8F0",
+            border_width=1,
+            border_color="#CBD5E1",
+            text_color="#0F172A",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._escolher_pasta_compartilhada,
+        )
+        self.btn_pasta.pack(side="right")
+
+        # Cartão central
+        area_central = ctk.CTkFrame(painel_direito, fg_color="transparent")
+        area_central.pack(expand=True, fill="both")
+
+        self.card = ctk.CTkFrame(
+            area_central,
+            width=420,
+            corner_radius=16,
+            fg_color="#FFFFFF",
+            border_width=1,
+            border_color="#E2E8F0",
+        )
+        self.card.place(relx=0.5, rely=0.48, anchor="center")
+
+        self.conteudo_card = ctk.CTkFrame(self.card, fg_color="transparent")
+        self.conteudo_card.pack(fill="both", expand=True, padx=32, pady=28)
+
+        self._mostrar_formulario_auth()
+
+    def _limpar_conteudo_card(self):
+        for widget in self.conteudo_card.winfo_children():
+            widget.destroy()
+
+    def _mostrar_formulario_auth(self):
+        self._limpar_conteudo_card()
+
+        ctk.CTkLabel(
+            self.conteudo_card,
+            text="Acesso ao Sistema",
+            font=ctk.CTkFont(size=22, weight="bold"),
+            text_color="#0F172A",
+        ).pack(anchor="w", pady=(0, 4))
+
+        ctk.CTkLabel(
+            self.conteudo_card,
+            text="Entre com suas credenciais ou cadastre um usuário.",
+            font=ctk.CTkFont(size=12),
+            text_color="#64748B",
+        ).pack(anchor="w", pady=(0, 16))
+
+        # Abas compactas estilo pílula exatamente como na imagem aprovada
+        self.seletor_aba = ctk.CTkSegmentedButton(
+            self.conteudo_card,
+            values=["Entrar", "Cadastrar"],
+            height=34,
+            corner_radius=8,
+            fg_color="#E2E8F0",
+            selected_color="#0F172A",
+            selected_hover_color="#1E293B",
+            unselected_color="#E2E8F0",
+            unselected_hover_color="#CBD5E1",
+            text_color=("#0F172A", "#0F172A"),
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._alternar_aba_auth,
+        )
+        self.seletor_aba.pack(anchor="center", pady=(0, 18))
+        self.seletor_aba.set("Entrar")
+        self._atualizar_cores_texto_abas("Entrar")
+
+        self.frame_campos_auth = ctk.CTkFrame(self.conteudo_card, fg_color="transparent")
+        self.frame_campos_auth.pack(fill="both", expand=True)
+
+        self._renderizar_aba_entrar()
+
+    def _atualizar_cores_texto_abas(self, aba_ativa):
+        try:
+            for valor, botao in self.seletor_aba._buttons_dict.items():
+                if valor == aba_ativa:
+                    botao.configure(text_color="#FFFFFF")
+                else:
+                    botao.configure(text_color="#0F172A")
+        except Exception:
+            pass
+
+    def _alternar_aba_auth(self, valor):
+        self._atualizar_cores_texto_abas(valor)
+        for widget in self.frame_campos_auth.winfo_children():
+            widget.destroy()
+
+        if valor == "Entrar":
+            self._renderizar_aba_entrar()
+        else:
+            self._renderizar_aba_cadastrar()
+
+    def _renderizar_aba_entrar(self):
+        ctk.CTkLabel(
+            self.frame_campos_auth,
+            text="Usuário",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#334155",
+        ).pack(anchor="w", pady=(0, 4))
+
+        self.entry_login_usuario = ctk.CTkEntry(
+            self.frame_campos_auth,
+            placeholder_text="Digite seu usuário",
+            width=356,
+            height=40,
+            corner_radius=8,
+            fg_color="#F8FAFC",
+            border_color="#CBD5E1",
+            text_color="#0F172A",
+        )
+        self.entry_login_usuario.pack(fill="x")
+
+        ctk.CTkLabel(
+            self.frame_campos_auth,
+            text="Senha",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#334155",
+        ).pack(anchor="w", pady=(12, 4))
+
+        self.entry_login_senha = ctk.CTkEntry(
+            self.frame_campos_auth,
+            placeholder_text="Digite sua senha",
+            show="*",
+            width=356,
+            height=40,
+            corner_radius=8,
+            fg_color="#F8FAFC",
+            border_color="#CBD5E1",
+            text_color="#0F172A",
+        )
+        self.entry_login_senha.pack(fill="x")
+        self.entry_login_senha.bind("<Return>", lambda event: self._fazer_login())
+
+        ctk.CTkButton(
+            self.frame_campos_auth,
+            text="Entrar no Sistema",
+            width=356,
+            height=42,
+            corner_radius=8,
+            fg_color="#0F172A",
+            hover_color="#1E293B",
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._fazer_login,
+        ).pack(fill="x", pady=(20, 0))
+
+    def _renderizar_aba_cadastrar(self):
+        ctk.CTkLabel(
+            self.frame_campos_auth,
+            text="Nome Completo",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#334155",
+        ).pack(anchor="w", pady=(0, 4))
+
+        self.entry_cad_nome = ctk.CTkEntry(
+            self.frame_campos_auth,
+            placeholder_text="Ex: João Silva",
+            width=356,
+            height=38,
+            corner_radius=8,
+            fg_color="#F8FAFC",
+            border_color="#CBD5E1",
+            text_color="#0F172A",
+        )
+        self.entry_cad_nome.pack(fill="x")
+
+        ctk.CTkLabel(
+            self.frame_campos_auth,
+            text="Usuário de Acesso",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#334155",
+        ).pack(anchor="w", pady=(10, 4))
+
+        self.entry_cad_usuario = ctk.CTkEntry(
+            self.frame_campos_auth,
+            placeholder_text="Ex: joao.silva",
+            width=356,
+            height=38,
+            corner_radius=8,
+            fg_color="#F8FAFC",
+            border_color="#CBD5E1",
+            text_color="#0F172A",
+        )
+        self.entry_cad_usuario.pack(fill="x")
+
+        ctk.CTkLabel(
+            self.frame_campos_auth,
+            text="Senha",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#334155",
+        ).pack(anchor="w", pady=(10, 4))
+
+        self.entry_cad_senha = ctk.CTkEntry(
+            self.frame_campos_auth,
+            placeholder_text="Crie uma senha",
+            show="*",
+            width=356,
+            height=38,
+            corner_radius=8,
+            fg_color="#F8FAFC",
+            border_color="#CBD5E1",
+            text_color="#0F172A",
+        )
+        self.entry_cad_senha.pack(fill="x")
+
+        ctk.CTkButton(
+            self.frame_campos_auth,
+            text="Salvar Novo Usuário",
+            width=356,
+            height=42,
+            corner_radius=8,
+            fg_color="#0F172A",
+            hover_color="#1E293B",
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._registrar_usuario,
+        ).pack(fill="x", pady=(18, 0))
+
+    def _mostrar_selecao_centro_custo(self):
+        self._limpar_conteudo_card()
+
+        nome_exibicao = self.usuario_logado.get("nome", "Usuário")
+
+        ctk.CTkLabel(
+            self.conteudo_card,
+            text=f"Olá, {nome_exibicao}!",
+            font=ctk.CTkFont(size=22, weight="bold"),
+            text_color="#0F172A",
+        ).pack(anchor="w", pady=(0, 4))
+
+        ctk.CTkLabel(
+            self.conteudo_card,
+            text="Escolha o Centro de Custo que deseja gerenciar agora:",
+            font=ctk.CTkFont(size=12),
+            text_color="#64748B",
+        ).pack(anchor="w", pady=(0, 20))
+
+        # Botão SP Lasercut
+        ctk.CTkButton(
+            self.conteudo_card,
+            text=f"🏢   {CENTROS_CUSTO['CC_01']['nome']}",
+            width=356,
+            height=48,
+            corner_radius=10,
+            fg_color="#FFFFFF",
+            hover_color="#EFF6FF",
+            border_width=2,
+            border_color="#1D4ED8",
+            text_color="#1E3A8A",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            command=lambda: self._selecionar_cc("CC_01"),
+        ).pack(fill="x", pady=(0, 12))
+
+        # Botão Movile
+        ctk.CTkButton(
+            self.conteudo_card,
+            text=f"🏭   {CENTROS_CUSTO['CC_02']['nome']}",
+            width=356,
+            height=48,
+            corner_radius=10,
+            fg_color="#FFFFFF",
+            hover_color="#F0FDFA",
+            border_width=2,
+            border_color="#0F766E",
+            text_color="#115E59",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            command=lambda: self._selecionar_cc("CC_02"),
+        ).pack(fill="x", pady=(0, 20))
+
+        # Rodapé de links: Trocar Usuário e Sair da Conta
+        frame_links = ctk.CTkFrame(self.conteudo_card, fg_color="transparent")
+        frame_links.pack(fill="x")
+
+        lbl_trocar = tk.Label(
+            frame_links,
+            text="⇄ Trocar Usuário",
+            font=("Segoe UI", 9, "underline"),
+            fg="#475569",
+            bg="#FFFFFF",
+            cursor="hand2",
+        )
+        lbl_trocar.pack(side="left")
+        lbl_trocar.bind("<Button-1>", lambda e: self._trocar_usuario())
+
+        lbl_deslogar = tk.Label(
+            frame_links,
+            text="Sair da conta",
+            font=("Segoe UI", 9, "underline"),
+            fg="#DC2626",
+            bg="#FFFFFF",
+            cursor="hand2",
+        )
+        lbl_deslogar.pack(side="right")
+        lbl_deslogar.bind("<Button-1>", lambda e: self._deslogar())
+
+    def _texto_status_pasta(self):
+        if self.pasta_atual and os.path.isdir(self.pasta_atual):
+            nome_pasta = os.path.basename(self.pasta_atual) or self.pasta_atual
+            return f"📂 {nome_pasta.upper()}"
+        return "⚠️ Pasta compartilhada não selecionada"
+
+    def _escolher_pasta_compartilhada(self):
+        pasta = filedialog.askdirectory(title="Selecione a Pasta Compartilhada no OneDrive")
+        if pasta:
+            salvar_pasta_compartilhada(pasta)
+            self.pasta_atual = pasta
+            self.lbl_caminho_pasta.configure(text=self._texto_status_pasta())
+            messagebox.showinfo(
+                "Pasta Configurada",
+                f"Pasta compartilhada configurada com sucesso:\n{pasta}",
+            )
+
+    def _fazer_login(self):
+        if not self.pasta_atual or not os.path.isdir(self.pasta_atual):
+            messagebox.showwarning(
+                "Pasta não definida",
+                "Selecione primeiro a pasta compartilhada no canto superior direito.",
+            )
+            return
+
+        usuario = self.entry_login_usuario.get().strip()
+        senha = self.entry_login_senha.get().strip()
+
+        if not usuario or not senha:
+            messagebox.showwarning("Campos obrigatórios", "Informe usuário e senha.")
+            return
+
+        sucesso, mensagem, dados_usuario = autenticar_usuario(usuario, senha)
+        if sucesso:
+            self.usuario_logado = dados_usuario
+            self._mostrar_selecao_centro_custo()
+        else:
+            messagebox.showerror("Falha no Login", mensagem)
+
+    def _registrar_usuario(self):
+        if not self.pasta_atual or not os.path.isdir(self.pasta_atual):
+            messagebox.showwarning(
+                "Pasta não definida",
+                "Selecione primeiro a pasta compartilhada no canto superior direito para salvar o cadastro.",
+            )
+            return
+
+        nome = self.entry_cad_nome.get().strip()
+        usuario = self.entry_cad_usuario.get().strip()
+        senha = self.entry_cad_senha.get().strip()
+
+        if not nome or not usuario or not senha:
+            messagebox.showwarning("Campos obrigatórios", "Preencha nome, usuário e senha.")
+            return
+
+        sucesso, mensagem = cadastrar_usuario(nome, usuario, senha)
+        if sucesso:
+            messagebox.showinfo("Cadastro Concluído", mensagem)
+            self.entry_cad_nome.delete(0, "end")
+            self.entry_cad_usuario.delete(0, "end")
+            self.entry_cad_senha.delete(0, "end")
+            self.seletor_aba.set("Entrar")
+            self._alternar_aba_auth("Entrar")
+            self.entry_login_usuario.delete(0, "end")
+            self.entry_login_usuario.insert(0, usuario)
+            self.entry_login_senha.focus()
+        else:
+            messagebox.showerror("Erro no Cadastro", mensagem)
+
+    def _selecionar_cc(self, codigo_cc):
+        if not self.pasta_atual or not os.path.isdir(self.pasta_atual):
+            messagebox.showwarning(
+                "Pasta não definida",
+                "Selecione a pasta compartilhada antes de abrir o sistema.",
+            )
+            return
+
+        if self.usuario_logado:
+            self.ao_iniciar_sistema(self.usuario_logado, codigo_cc)
+
+    def _trocar_usuario(self):
+        self.usuario_logado = None
+        self._mostrar_formulario_auth()
+        self.entry_login_usuario.focus()
+
+    def _deslogar(self):
+        self.usuario_logado = None
+        self._mostrar_formulario_auth()
+        messagebox.showinfo("Sessão Encerrada", "Você saiu da sua conta com segurança.")
+
+
+================================================================================
+ARQUIVO: tela_principal.py
+================================================================================
+import customtkinter as ctk
+from mod_administrativo import ModuloAdministrativoFrame
+
+
+class TelaPrincipalFrame(ctk.CTkFrame):
+    def __init__(self, master, usuario, codigo_cc, ao_voltar_login):
+        super().__init__(master, fg_color="#F8FAFC")
+        self.usuario = usuario or {}
+        self.codigo_cc = codigo_cc
+        self.ao_voltar_login = ao_voltar_login
+
+        self.modulo_ativo = None
+        self.botoes_menu = {}
+
+        if self.codigo_cc == "CC_01":
+            self.nome_cc = "SP Lasercut"
+            self.cor_cc = "#1D4ED8"
+            self.cor_cc_fundo = "#EFF6FF"
+            self.cor_cc_borda = "#BFDBFE"
+        else:
+            self.nome_cc = "Movile"
+            self.cor_cc = "#0F766E"
+            self.cor_cc_fundo = "#F0FDFA"
+            self.cor_cc_borda = "#99F6E4"
+
+        self._construir_interface()
+        self.selecionar_modulo("administrativo")
+
+    def _construir_interface(self):
+        self.sidebar = ctk.CTkFrame(self, width=240, corner_radius=0, fg_color="#0F172A")
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
+
+        box_topo = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        box_topo.pack(fill="x", padx=20, pady=(24, 16))
+
+        badge = ctk.CTkFrame(box_topo, fg_color="#1E293B", corner_radius=12, height=24)
+        badge.pack(anchor="w", pady=(0, 8))
+        ctk.CTkLabel(
+            badge,
+            text="●  SISTEMA INTEGRADO",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color="#60A5FA",
+        ).pack(padx=10, pady=2)
+
+        ctk.CTkLabel(
+            box_topo,
+            text="Gestão Empresarial",
+            font=ctk.CTkFont(size=18, weight="bold"),
+            text_color="#FFFFFF",
+        ).pack(anchor="w")
+
+        card_cc = ctk.CTkFrame(
+            self.sidebar, fg_color="#1E293B", corner_radius=10, border_width=1, border_color="#334155"
+        )
+        card_cc.pack(fill="x", padx=16, pady=(0, 20))
+
+        ctk.CTkLabel(
+            card_cc,
+            text="CENTRO DE CUSTO ATIVO",
+            font=ctk.CTkFont(size=9, weight="bold"),
+            text_color="#94A3B8",
+        ).pack(anchor="w", padx=12, pady=(8, 2))
+
+        linha_cc = ctk.CTkFrame(card_cc, fg_color="transparent")
+        linha_cc.pack(fill="x", padx=12, pady=(0, 8))
+
+        ponto = ctk.CTkFrame(linha_cc, width=10, height=10, corner_radius=5, fg_color=self.cor_cc)
+        ponto.pack(side="left", padx=(0, 8))
+
+        ctk.CTkLabel(
+            linha_cc,
+            text=self.nome_cc,
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color="#FFFFFF",
+        ).pack(side="left")
+
+        ctk.CTkLabel(
+            self.sidebar,
+            text="MÓDULOS DO SISTEMA",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color="#64748B",
+        ).pack(anchor="w", padx=20, pady=(0, 6))
+
+        itens = [
+            ("administrativo", "📊   Gestão Administrativa"),
+            ("orcamento", "📄   Orçamentos"),
+            ("maquinas", "⚙️   Gestão de Máquinas"),
+        ]
+        for chave, texto in itens:
+            btn = ctk.CTkButton(
+                self.sidebar,
+                text=texto,
+                height=40,
+                corner_radius=8,
+                anchor="w",
+                fg_color="transparent",
+                hover_color="#1E293B",
+                text_color="#CBD5E1",
+                font=ctk.CTkFont(size=13, weight="bold"),
+                command=lambda c=chave: self.selecionar_modulo(c),
+            )
+            btn.pack(fill="x", padx=14, pady=3)
+            self.botoes_menu[chave] = btn
+
+        rodape = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        rodape.pack(side="bottom", fill="x", padx=16, pady=18)
+
+        ctk.CTkFrame(rodape, height=1, fg_color="#1E293B").pack(fill="x", pady=(0, 12))
+
+        nome_op = self.usuario.get("nome_completo") or self.usuario.get("nome") or "Operador"
+        ctk.CTkLabel(
+            rodape,
+            text=f"Operador: {nome_op}",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#E2E8F0",
+        ).pack(anchor="w", padx=4, pady=(0, 8))
+
+        ctk.CTkButton(
+            rodape,
+            text="⇄  Trocar Centro de Custo / Sair",
+            height=36,
+            corner_radius=8,
+            fg_color="#1E293B",
+            hover_color="#334155",
+            text_color="#CBD5E1",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self.ao_voltar_login,
+        ).pack(fill="x")
+
+        self.area_direita = ctk.CTkFrame(self, fg_color="#F8FAFC", corner_radius=0)
+        self.area_direita.pack(side="right", fill="both", expand=True)
+
+        self.header = ctk.CTkFrame(
+            self.area_direita, height=62, corner_radius=0, fg_color="#FFFFFF", border_width=1, border_color="#E2E8F0"
+        )
+        self.header.pack(fill="x")
+        self.header.pack_propagate(False)
+
+        self.lbl_titulo_modulo = ctk.CTkLabel(
+            self.header,
+            text="Gestão Administrativa",
+            font=ctk.CTkFont(size=19, weight="bold"),
+            text_color="#0F172A",
+        )
+        self.lbl_titulo_modulo.pack(side="left", padx=24)
+
+        pill_cc = ctk.CTkFrame(
+            self.header,
+            fg_color=self.cor_cc_fundo,
+            border_width=1,
+            border_color=self.cor_cc_borda,
+            corner_radius=14,
+        )
+        pill_cc.pack(side="right", padx=24)
+
+        ctk.CTkLabel(
+            pill_cc,
+            text=f"Unidade: {self.nome_cc}",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=self.cor_cc,
+        ).pack(padx=14, pady=4)
+
+        self.container_modulo = ctk.CTkFrame(self.area_direita, fg_color="transparent")
+        self.container_modulo.pack(fill="both", expand=True, padx=22, pady=18)
+
+    def selecionar_modulo(self, chave_modulo: str):
+        if self.modulo_ativo == chave_modulo:
+            return
+        self.modulo_ativo = chave_modulo
+
+        for chave, btn in self.botoes_menu.items():
+            if chave == chave_modulo:
+                btn.configure(fg_color=self.cor_cc, text_color="#FFFFFF")
+            else:
+                btn.configure(fg_color="transparent", text_color="#CBD5E1")
+
+        for widget in self.container_modulo.winfo_children():
+            widget.destroy()
+
+        if chave_modulo == "administrativo":
+            self.lbl_titulo_modulo.configure(text="Gestão Administrativa")
+            mod = ModuloAdministrativoFrame(
+                self.container_modulo,
+                usuario=self.usuario,
+                codigo_cc=self.codigo_cc,
+            )
+            mod.pack(fill="both", expand=True)
+        elif chave_modulo == "orcamento":
+            self.lbl_titulo_modulo.configure(text="Orçamentos")
+            self._renderizar_placeholder("Módulo de Orçamentos em preparação (Etapa 2).")
+        elif chave_modulo == "maquinas":
+            self.lbl_titulo_modulo.configure(text="Gestão de Máquinas")
+            self._renderizar_placeholder("Módulo de Gestão de Máquinas em preparação (Etapa 3).")
+
+    def _renderizar_placeholder(self, mensagem: str):
+        card = ctk.CTkFrame(
+            self.container_modulo, fg_color="#FFFFFF", corner_radius=12, border_width=1, border_color="#E2E8F0"
+        )
+        card.pack(fill="both", expand=True)
+        ctk.CTkLabel(
+            card,
+            text=mensagem,
+            font=ctk.CTkFont(size=15, weight="bold"),
+            text_color="#475569",
+        ).place(relx=0.5, rely=0.5, anchor="center")
+
